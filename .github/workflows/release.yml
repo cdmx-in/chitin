@@ -34,7 +34,7 @@ jobs:
       CC_aarch64_unknown_linux_musl: musl-gcc
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -46,8 +46,8 @@ jobs:
         if: endsWith(matrix.target, '-musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
-      - run: cargo test --release --target ${{ matrix.target }}
-      - run: cargo build --release --target ${{ matrix.target }}
+      - run: cargo test --locked --release --target ${{ matrix.target }}
+      - run: cargo build --locked --release --target ${{ matrix.target }}
 
       - name: Package
         run: |
@@ -60,7 +60,7 @@ jobs:
           # racing to overwrite the same release asset.
           sha256sum $NAME.tar.gz > $NAME.tar.gz.sha256
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: |
             chitin-*.tar.gz

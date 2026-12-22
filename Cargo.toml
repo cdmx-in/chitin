@@ -2,8 +2,13 @@
 name = "chitin"
 version = "0.1.1"
 edition = "2024"
+rust-version = "1.95"
 description = "On-access malware scanning for Linux: fanotify exec interception with YARA-X verdicts"
 repository = "https://github.com/cdmx-in/chitin"
+homepage = "https://cdmx.in"
+readme = "README.md"
+keywords = ["yara", "fanotify", "malware", "security", "linux"]
+categories = ["command-line-utilities", "os::linux-apis"]
 authors = ["Codemax IT Solutions Pvt. Ltd. <roney.dsilva@cdmx.in>"]
 
 [profile.release]
@@ -11,5 +16,5 @@ lto = true
 codegen-units = 1
 
 [dependencies]
-nix = { version = "0.31.3", features = ["fanotify", "fs"] }
-yara-x = "1.19.0"
+nix = { version = "0.32.0", features = ["fanotify", "fs"] }
+yara-x = "1.25.0"

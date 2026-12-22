@@ -2,11 +2,16 @@
 //!
 //! Intercepts execution via fanotify permission events, scans the target with
 //! YARA-X, and returns an allow/deny verdict to the kernel. Requires
-//! CAP_SYS_ADMIN and kernel >= 3.8 (>= 5.0 for FAN_OPEN_EXEC_PERM).
+//! CAP_SYS_ADMIN and kernel >= 5.0 (FAN_OPEN_EXEC_PERM).
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
 use std::os::fd::{AsRawFd, BorrowedFd};
+use std::time::Duration;
 
+use nix::errno::Errno;
+use nix::fcntl::AT_FDCWD;
 use nix::sys::fanotify::{
     EventFFlags, Fanotify, FanotifyResponse, InitFlags, MarkFlags, MaskFlags, Response,
 };
@@ -17,15 +22,29 @@ use nix::sys::stat::fstat;
 /// binaries turn out to matter.
 const MAX_SCAN_BYTES: usize = 32 * 1024 * 1024;
 
+/// A scan running longer than this is abandoned and the file allowed. Every
+/// exec on the watched mount waits on the scanner, so one slow file must not
+/// be able to freeze the machine.
+const SCAN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Verdict cache limit. Cleared when full, so a flood of unique files cannot
+/// grow memory without bound.
+const MAX_CACHE_ENTRIES: usize = 100_000;
+
 /// Identifies file content without hashing it. Cheap enough to check on every
 /// exec, which is the point — /bin/sh is scanned once, not thousands of times.
-/// ponytail: stat-based, so content swapped without touching mtime/size is
-/// missed. Switch to blake3 of the contents if that threat matters.
+/// ctime is included because, unlike mtime, userspace cannot set it, so
+/// rewriting a file and resetting its mtime still changes the id.
+/// ponytail: stat-based, so a clock rolled back can still collide. Switch to
+/// blake3 of the contents if that threat matters.
 #[derive(PartialEq, Eq, Hash, Clone, Copy)]
 struct FileId {
     dev: u64,
     ino: u64,
     mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
     size: i64,
 }
 
@@ -36,6 +55,9 @@ impl FileId {
             dev: st.st_dev as u64,
             ino: st.st_ino as u64,
             mtime: st.st_mtime,
+            mtime_nsec: st.st_mtime_nsec,
+            ctime: st.st_ctime,
+            ctime_nsec: st.st_ctime_nsec,
             size: st.st_size,
         })
     }
@@ -59,8 +81,7 @@ impl From<Verdict> for Response {
 
 /// The actual detection decision. Split out from the event loop so it can be
 /// tested without root or a live fanotify group.
-fn scan_verdict(rules: &yara_x::Rules, data: &[u8]) -> (Verdict, Vec<String>) {
-    let mut scanner = yara_x::Scanner::new(rules);
+fn scan_verdict(scanner: &mut yara_x::Scanner, data: &[u8]) -> (Verdict, Vec<String>) {
     match scanner.scan(data) {
         Ok(results) => {
             let hits: Vec<String> = results
@@ -82,23 +103,19 @@ fn scan_verdict(rules: &yara_x::Rules, data: &[u8]) -> (Verdict, Vec<String>) {
     }
 }
 
-fn read_capped(fd: BorrowedFd, max: usize) -> nix::Result<Vec<u8>> {
+fn read_capped(fd: BorrowedFd, max: usize) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::new();
-    let mut chunk = vec![0u8; 64 * 1024];
-    loop {
-        let n = nix::unistd::read(fd, &mut chunk)?;
-        if n == 0 || buf.len() >= max {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    }
-    buf.truncate(max);
+    // A dup, so the event's own fd stays open for the response.
+    File::from(fd.try_clone_to_owned()?)
+        .take(max as u64)
+        .read_to_end(&mut buf)?;
     Ok(buf)
 }
 
 fn path_of(fd: BorrowedFd) -> String {
     std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
-        .map(|p| p.display().to_string())
+        // Escaped, so a newline in a file name cannot forge a log line.
+        .map(|p| p.display().to_string().escape_debug().to_string())
         .unwrap_or_else(|_| "<unknown>".into())
 }
 
@@ -109,7 +126,10 @@ fn compile_rules(dir: &str) -> Result<yara_x::Rules, Box<dyn std::error::Error>>
         let path = entry?.path();
         if path.extension().is_some_and(|e| e == "yar" || e == "yara") {
             let src = std::fs::read_to_string(&path)?;
-            compiler.add_source(src.as_str())?;
+            // The origin puts the file name in compile errors.
+            compiler.add_source(
+                yara_x::SourceCode::from(src.as_str()).with_origin(path.display().to_string()),
+            )?;
             count += 1;
         }
     }
@@ -123,12 +143,15 @@ fn compile_rules(dir: &str) -> Result<yara_x::Rules, Box<dyn std::error::Error>>
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: {} <rules-dir> [mount-point]", args[0]);
-        eprintln!("  scans on exec under <mount-point> (default /), needs root");
+        eprintln!("usage: {} <rules-dir> [mount-point...]", args[0]);
+        eprintln!("  scans on exec under each <mount-point> (default /), needs root");
         std::process::exit(2);
     }
     let rules = compile_rules(&args[1])?;
-    let target = args.get(2).map(String::as_str).unwrap_or("/");
+    let mut targets: Vec<&str> = args[2..].iter().map(String::as_str).collect();
+    if targets.is_empty() {
+        targets.push("/");
+    }
 
     // FAN_CLASS_CONTENT is required for permission events — notify-class
     // groups cannot return a verdict.
@@ -137,16 +160,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         EventFFlags::O_RDONLY,
     )?;
 
-    // AT_FDCWD is ignored for an absolute path, but mark() still wants an fd.
-    let cwd = unsafe { BorrowedFd::borrow_raw(nix::libc::AT_FDCWD) };
-    fan.mark(
-        MarkFlags::FAN_MARK_ADD | MarkFlags::FAN_MARK_MOUNT,
-        MaskFlags::FAN_OPEN_EXEC_PERM,
-        cwd,
-        Some(target),
-    )?;
-    eprintln!("chitin: watching exec on {target}");
+    // FAN_MARK_MOUNT covers only the one mount the path is on, so each
+    // mount point has to be marked separately.
+    for target in targets {
+        fan.mark(
+            MarkFlags::FAN_MARK_ADD | MarkFlags::FAN_MARK_MOUNT,
+            MaskFlags::FAN_OPEN_EXEC_PERM,
+            AT_FDCWD,
+            Some(target),
+        )
+        .map_err(|e| format!("cannot watch {target}: {e}"))?;
+        eprintln!("chitin: watching exec on {target}");
+    }
 
+    let mut scanner = yara_x::Scanner::new(&rules);
+    scanner.set_timeout(SCAN_TIMEOUT);
     let me = std::process::id() as i32;
     let mut cache: HashMap<FileId, Verdict> = HashMap::new();
 
@@ -168,29 +196,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match FileId::of(fd) {
                     Ok(id) if id.size as usize > MAX_SCAN_BYTES => Verdict::Allow,
                     Ok(id) => match cache.get(&id) {
-                        Some(&cached) => cached,
-                        None => {
-                            let v = match read_capped(fd, MAX_SCAN_BYTES) {
-                                Ok(data) => {
-                                    let (v, hits) = scan_verdict(&rules, &data);
-                                    if v == Verdict::Deny {
-                                        println!(
-                                            "chitin: DENY pid={} {} [{}]",
-                                            event.pid(),
-                                            path_of(fd),
-                                            hits.join(", ")
-                                        );
-                                    }
-                                    v
-                                }
-                                Err(e) => {
-                                    eprintln!("chitin: read error, allowing: {e}");
-                                    Verdict::Allow
-                                }
-                            };
-                            cache.insert(id, v);
-                            v
+                        Some(&cached) => {
+                            if cached == Verdict::Deny {
+                                println!(
+                                    "chitin: DENY pid={} {} [cached]",
+                                    event.pid(),
+                                    path_of(fd)
+                                );
+                            }
+                            cached
                         }
+                        None => match read_capped(fd, MAX_SCAN_BYTES) {
+                            Ok(data) => {
+                                let (v, hits) = scan_verdict(&mut scanner, &data);
+                                if v == Verdict::Deny {
+                                    println!(
+                                        "chitin: DENY pid={} {} [{}]",
+                                        event.pid(),
+                                        path_of(fd),
+                                        hits.join(", ")
+                                    );
+                                }
+                                if cache.len() >= MAX_CACHE_ENTRIES {
+                                    cache.clear();
+                                }
+                                cache.insert(id, v);
+                                v
+                            }
+                            // Not cached: a transient read error must not
+                            // become a permanent allow for this file.
+                            Err(e) => {
+                                eprintln!("chitin: read error, allowing: {e}");
+                                Verdict::Allow
+                            }
+                        },
                     },
                     Err(e) => {
                         eprintln!("chitin: fstat error, allowing: {e}");
@@ -199,7 +238,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
 
-            fan.write_response(FanotifyResponse::new(fd, verdict.into()))?;
+            // ENOENT: the exec was cancelled (process killed) before we
+            // answered. Nothing is waiting, and it must not stop the scanner.
+            match fan.write_response(FanotifyResponse::new(fd, verdict.into())) {
+                Ok(()) | Err(Errno::ENOENT) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
     }
 }
@@ -218,12 +262,13 @@ mod tests {
     #[test]
     fn denies_matching_content_and_allows_clean() {
         let r = rules();
+        let mut s = yara_x::Scanner::new(&r);
 
-        let (v, hits) = scan_verdict(&r, b"harmless ELF-ish bytes");
+        let (v, hits) = scan_verdict(&mut s, b"harmless ELF-ish bytes");
         assert_eq!(v, Verdict::Allow);
         assert!(hits.is_empty());
 
-        let (v, hits) = scan_verdict(&r, b"prefix X5O!P%@AP suffix");
+        let (v, hits) = scan_verdict(&mut s, b"prefix X5O!P%@AP suffix");
         assert_eq!(v, Verdict::Deny, "matching rule must deny");
         assert_eq!(hits, vec!["eicar_ish"]);
     }
